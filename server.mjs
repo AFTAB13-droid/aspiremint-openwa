@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import pino from "pino";
 import crypto from "crypto";
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   initAuthCreds,
   BufferJSON,
@@ -90,9 +91,20 @@ async function useMongoAuthState() {
 let sock = null;
 let isConnected = false;
 let connectedPhone = null;
+let latestQr = null;
 let authClearFn = null;
 const sendQueue = [];
 let isWorkerRunning = false;
+
+function normalizePhoneDigits(raw) {
+  let d = String(raw || "").replace(/\D/g, "");
+  if (d.length === 11 && d.startsWith("0")) {
+    d = "91" + d.slice(1);
+  } else if (d.length === 10) {
+    d = "91" + d;
+  }
+  return d;
+}
 
 async function startWhatsApp() {
   const { state, saveCreds, clearAll } = await useMongoAuthState();
@@ -104,15 +116,22 @@ async function startWhatsApp() {
     logger: pino({ level: "silent" }),
     auth: state,
     printQRInTerminal: false,
-    browser: ["AspireMint", "Chrome", "120.0.0"],
+    browser: Browsers.ubuntu("Chrome"),
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    connectTimeoutMs: 60000,
   });
 
   sock.ev.on("creds.update", saveCreds);
 
   sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect } = update;
+    const { connection, lastDisconnect, qr } = update;
+    if (qr) {
+      latestQr = qr;
+    }
     if (connection === "open") {
       isConnected = true;
+      latestQr = null;
       connectedPhone = sock?.user?.id?.split(":")[0] || null;
       console.log("[OpenWA] Connected:", connectedPhone);
       processQueue();
@@ -125,7 +144,7 @@ async function startWhatsApp() {
       if (!shouldReconnect && authClearFn) {
         await authClearFn();
       }
-      setTimeout(startWhatsApp, 4000);
+      setTimeout(startWhatsApp, 3000);
     }
   });
 }
@@ -173,7 +192,8 @@ app.get("/api/status", requireApiKey, (req, res) => {
     connected: isConnected,
     phone: connectedPhone,
     queued: sendQueue.length,
-    message: isConnected ? "Connected" : "Awaiting 8-digit pairing",
+    qr: isConnected ? null : latestQr,
+    message: isConnected ? "Connected" : "Awaiting 8-digit pairing or QR scan",
   });
 });
 
@@ -186,12 +206,12 @@ app.post("/api/pair", requireApiKey, async (req, res) => {
     if (!sock) {
       return res.status(503).json({ success: false, message: "Socket initializing, try again in 3s" });
     }
-    const digits = String(req.body?.phone || "").replace(/\D/g, "");
-    if (digits.length < 10) {
-      return res.status(400).json({ success: false, message: "Enter phone with country code (e.g. 919876543210)" });
+    const digits = normalizePhoneDigits(req.body?.phone);
+    if (digits.length < 11) {
+      return res.status(400).json({ success: false, message: "Enter valid phone with country code (e.g. 919876543210)" });
     }
     const code = await sock.requestPairingCode(digits);
-    return res.json({ success: true, code });
+    return res.json({ success: true, code, normalizedPhone: digits });
   } catch (err) {
     return res.status(500).json({ success: false, message: err?.message || "Pairing failed" });
   }
@@ -258,15 +278,20 @@ app.get("/", (req, res) => {
     <p>Pair your spare WhatsApp number using an 8-digit pairing code.</p>
     <div id="st" class="status">Status: ${isConnected ? "Connected (+" + connectedPhone + ")" : "Not Paired Yet"}</div>
     <input id="key" type="password" placeholder="Enter your API_KEY" />
-    <input id="phone" type="text" placeholder="WhatsApp Number with country code (e.g. 919876543210)" />
+    <input id="phone" type="text" placeholder="WhatsApp Number (e.g. 919876543210)" />
     <button onclick="getCode()">Get 8-Digit Pairing Code</button>
+    <button onclick="getQR()" style="margin-top:8px;background:#0f172a">Or Show QR Code (Instant Backup)</button>
     <div id="codeBox" class="code"></div>
+    <div id="qrBox" style="display:none;margin-top:14px;text-align:center">
+      <img id="qrImg" style="border-radius:12px;border:1px solid #cbd5e1;padding:8px;background:#fff" width="210" height="210" />
+    </div>
   </div>
   <script>
     async function getCode() {
       const key = document.getElementById('key').value.trim();
       const phone = document.getElementById('phone').value.trim();
       const box = document.getElementById('codeBox');
+      document.getElementById('qrBox').style.display = 'none';
       box.style.display = 'block';
       box.textContent = 'Requesting...';
       const r = await fetch('/api/pair', {
@@ -278,6 +303,27 @@ app.get("/", (req, res) => {
       if (d.code) box.textContent = d.code;
       else if (d.alreadyConnected) box.textContent = 'Connected: +' + d.phone;
       else box.textContent = d.message || 'Error';
+    }
+    async function getQR() {
+      const key = document.getElementById('key').value.trim();
+      const r = await fetch('/api/status', { headers: { 'x-api-key': key } });
+      const d = await r.json();
+      const qrBox = document.getElementById('qrBox');
+      const box = document.getElementById('codeBox');
+      if (d.connected) {
+        box.style.display = 'block';
+        box.textContent = 'Connected: +' + d.phone;
+        qrBox.style.display = 'none';
+        return;
+      }
+      if (d.qr) {
+        box.style.display = 'none';
+        qrBox.style.display = 'block';
+        document.getElementById('qrImg').src = 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=' + encodeURIComponent(d.qr);
+      } else {
+        box.style.display = 'block';
+        box.textContent = d.message || 'QR not ready yet — refresh in 3s';
+      }
     }
   </script>
 </body>
