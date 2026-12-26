@@ -95,6 +95,9 @@ let latestQr = null;
 let authClearFn = null;
 const sendQueue = [];
 let isWorkerRunning = false;
+let lastSentAt = null;
+let lastSentTo = null;
+let lastSendError = null;
 
 function normalizePhoneDigits(raw) {
   let d = String(raw || "").replace(/\D/g, "");
@@ -149,6 +152,27 @@ async function startWhatsApp() {
   });
 }
 
+async function sendViaBaileys(rawPhone, text) {
+  const digits = normalizePhoneDigits(rawPhone);
+  let targetJid = `${digits}@s.whatsapp.net`;
+  try {
+    const [result] = await sock.onWhatsApp(digits);
+    if (result?.exists && result?.jid) {
+      targetJid = result.jid;
+    } else if (result && result.exists === false) {
+      throw new Error(`Number ${digits} is not registered on WhatsApp`);
+    }
+  } catch (lookupErr) {
+    if (lookupErr?.message?.includes("not registered")) throw lookupErr;
+    // If onWhatsApp lookup fails transiently, fall back to standard JID
+  }
+  const sent = await sock.sendMessage(targetJid, { text });
+  lastSentAt = new Date().toISOString();
+  lastSentTo = digits;
+  lastSendError = null;
+  return sent;
+}
+
 async function processQueue() {
   if (isWorkerRunning || !isConnected || !sock) return;
   isWorkerRunning = true;
@@ -156,11 +180,10 @@ async function processQueue() {
   while (sendQueue.length > 0 && isConnected && sock) {
     const job = sendQueue.shift();
     try {
-      const digits = String(job.phone).replace(/\D/g, "");
-      const jid = `${digits}@s.whatsapp.net`;
-      await sock.sendMessage(jid, { text: job.message });
+      await sendViaBaileys(job.phone, job.message);
     } catch (err) {
-      console.error("[OpenWA Queue Error]:", err?.message || err);
+      lastSendError = err?.message || String(err);
+      console.error("[OpenWA Queue Error]:", lastSendError);
     }
     // Safe 1.5s anti-ban spacing between messages
     await new Promise((r) => setTimeout(r, 1500));
@@ -183,7 +206,13 @@ function requireApiKey(req, res, next) {
 
 // --- Endpoints ---
 app.get("/health", (req, res) => {
-  res.json({ ok: true, connected: isConnected, queued: sendQueue.length });
+  res.json({
+    ok: true,
+    connected: isConnected,
+    queued: sendQueue.length,
+    lastSentAt,
+    lastSendError,
+  });
 });
 
 app.get("/api/status", requireApiKey, (req, res) => {
@@ -192,6 +221,9 @@ app.get("/api/status", requireApiKey, (req, res) => {
     connected: isConnected,
     phone: connectedPhone,
     queued: sendQueue.length,
+    lastSentAt,
+    lastSentTo,
+    lastSendError,
     qr: isConnected ? null : latestQr,
     message: isConnected ? "Connected" : "Awaiting 8-digit pairing or QR scan",
   });
@@ -252,6 +284,27 @@ app.post("/api/enqueue", requireApiKey, (req, res) => {
   sendQueue.push({ jobId, phone, message, userName });
   processQueue();
   return res.status(202).json({ success: true, jobId, queued: sendQueue.length });
+});
+
+// Direct Synchronous Send (Used by Admin Test Button to verify real delivery)
+app.post("/api/send-direct", requireApiKey, async (req, res) => {
+  try {
+    const { phone, message } = req.body || {};
+    if (!phone || !message) {
+      return res.status(400).json({ success: false, message: "phone and message are required" });
+    }
+    if (!isConnected || !sock) {
+      return res.status(503).json({ success: false, message: "WhatsApp not connected" });
+    }
+    const sent = await sendViaBaileys(phone, message);
+    return res.json({
+      success: true,
+      messageId: sent?.key?.id || "DELIVERED",
+    });
+  } catch (err) {
+    lastSendError = err?.message || "Direct send failed";
+    return res.status(500).json({ success: false, message: lastSendError });
+  }
 });
 
 // Simple Pairing Dashboard UI
